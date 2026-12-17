@@ -302,7 +302,9 @@ async fn serve_on_an_adapter(
             }
         }
     };
-    adapter.set_powered(true).await?;
+    if let Err(error) = adapter.set_powered(true).await {
+        confirm_power_on(error, || adapter.is_powered()).await?;
+    }
 
     // Pairable only matters while we advertise, and the board reports `Pairable: no` by default.
     // Left open rather than gated behind a window: the PIN carries what a window would add, as
@@ -761,40 +763,78 @@ async fn serve_on_an_adapter(
     Ok(())
 }
 
+// BlueZ can already be powering up when our Powered=true request returns Busy.
+async fn confirm_power_on<F, Fut>(error: bluer::Error, mut powered: F) -> bluer::Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bluer::Result<bool>>,
+{
+    if !matches!(&error.kind, bluer::ErrorKind::Internal(bluer::InternalErrorKind::DBus(name))
+        if name == "org.bluez.Error.Busy")
+    {
+        return Err(error);
+    }
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !powered().await? {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or(Err(error))
+}
+
 /// BlueZ does not always call StopNotify when Android kills its GATT client. Re-register the
 /// application when the actual phone disconnects so its old CCC state cannot hold the robot busy.
 /// Track the writer's exact device and session, so a connected gamepad cannot mask a dead phone.
 async fn watch_session_peer(adapter: &bluer::Adapter, current: &SessionSlot, peer: &PeerSlot) {
-    let mut missing_since: Option<tokio::time::Instant> = None;
+    watch_peer(current, peer, |address| async move {
+        adapter.device(address)?.is_connected().await
+    })
+    .await;
+}
+
+fn active_peer(
+    current: &SessionSlot,
+    peer: &PeerSlot,
+) -> Option<(bluer::Address, mpsc::Sender<Vec<u8>>)> {
+    let slot = current.lock().expect("write slot poisoned");
+    let active = slot.as_ref()?;
+    peer.lock()
+        .expect("peer slot poisoned")
+        .clone()
+        .filter(|(_, tx)| active.same_channel(tx))
+}
+
+async fn watch_peer<F, Fut>(current: &SessionSlot, peer: &PeerSlot, mut connected: F)
+where
+    F: FnMut(bluer::Address) -> Fut,
+    Fut: std::future::Future<Output = bluer::Result<bool>>,
+{
+    let poll = Duration::from_millis(500);
     loop {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let active = current.lock().expect("write slot poisoned").clone();
-        let observed = peer.lock().expect("peer slot poisoned").clone();
-        let Some((address, tx)) = observed.filter(|(_, tx)| {
-            active
-                .as_ref()
-                .is_some_and(|active| active.same_channel(tx))
-        }) else {
-            missing_since = None;
+        tokio::time::sleep(poll).await;
+        let Some((address, tx)) = active_peer(current, peer) else {
             continue;
         };
-        let connected = tokio::time::timeout(Duration::from_secs(1), async {
-            adapter.device(address)?.is_connected().await
-        })
-        .await;
-        if matches!(connected, Ok(Ok(true))) {
-            missing_since = None;
-            continue;
-        }
-        let since = missing_since.get_or_insert_with(tokio::time::Instant::now);
-        if since.elapsed() >= Duration::from_secs(2)
-            && current
-                .lock()
-                .expect("write slot poisoned")
-                .as_ref()
-                .is_some_and(|active| active.same_channel(&tx))
-        {
-            return;
+        let mut missing_since = None;
+        let mut disconnected = false;
+        loop {
+            let state = tokio::time::timeout(Duration::from_secs(1), connected(address)).await;
+            if matches!(state, Ok(Ok(true)))
+                || !active_peer(current, peer)
+                    .is_some_and(|(addr, active)| addr == address && active.same_channel(&tx))
+            {
+                break;
+            }
+            // Only two explicit negative samples can shorten the grace period for D-Bus failures.
+            let since = missing_since.get_or_insert_with(tokio::time::Instant::now);
+            let confirmed = matches!(state, Ok(Ok(false)));
+            if (disconnected && confirmed) || since.elapsed() >= Duration::from_secs(2) {
+                return;
+            }
+            disconnected = confirmed;
+            tokio::time::sleep(poll).await;
         }
     }
 }
@@ -1367,5 +1407,104 @@ async fn watch_adapter(adapter: &bluer::Adapter) {
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session_slots() -> (SessionSlot, PeerSlot) {
+        let (tx, _rx) = mpsc::channel(1);
+        (
+            Arc::new(StdMutex::new(Some(tx.clone()))),
+            Arc::new(StdMutex::new(Some((bluer::Address::default(), tx)))),
+        )
+    }
+
+    // A failed read between two negatives must break the streak.
+    #[tokio::test(start_paused = true)]
+    async fn disconnect_needs_consecutive_negative_samples() {
+        let (current, peer) = session_slots();
+        let mut states = [
+            Ok(false),
+            Ok(true),
+            Ok(false),
+            Err(busy()),
+            Ok(false),
+            Ok(false),
+        ]
+        .into_iter();
+        watch_peer(&current, &peer, |_| {
+            std::future::ready(states.next().unwrap())
+        })
+        .await;
+        assert_eq!(states.len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn confirmed_disconnect_releases_after_two_polls() {
+        let (current, peer) = session_slots();
+        let start = tokio::time::Instant::now();
+        watch_peer(&current, &peer, |_| std::future::ready(Ok(false))).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn property_errors_keep_the_full_grace_period() {
+        let (current, peer) = session_slots();
+        let start = tokio::time::Instant::now();
+        watch_peer(&current, &peer, |_| std::future::ready(Err(busy()))).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(2500));
+    }
+
+    // A reconnect can replace the writer while a property read is in flight.
+    #[tokio::test(start_paused = true)]
+    async fn replacement_session_does_not_inherit_negative_samples() {
+        let (current, peer) = session_slots();
+        let mut reads = 0;
+        watch_peer(&current, &peer, |address| {
+            reads += 1;
+            if reads == 2 {
+                let (tx, _rx) = mpsc::channel(1);
+                *current.lock().unwrap() = Some(tx.clone());
+                *peer.lock().unwrap() = Some((address, tx));
+            }
+            std::future::ready(Ok(false))
+        })
+        .await;
+        assert_eq!(reads, 4);
+    }
+
+    fn busy() -> bluer::Error {
+        dbus::Error::new_custom("org.bluez.Error.Busy", "busy").into()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn power_race_requires_confirmed_power() {
+        let mut states = [false, false, true].into_iter();
+        confirm_power_on(busy(), || std::future::ready(Ok(states.next().unwrap())))
+            .await
+            .unwrap();
+        assert_eq!(states.len(), 0);
+        let failure = confirm_power_on(busy(), || std::future::ready(Ok(false))).await;
+        assert_eq!(failure.unwrap_err().kind, busy().kind);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_power_read_cannot_block_bring_up() {
+        let start = tokio::time::Instant::now();
+        let failure = confirm_power_on(busy(), std::future::pending).await;
+        assert_eq!(failure.unwrap_err().kind, busy().kind);
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_power_errors_propagate() {
+        let denied = || dbus::Error::new_custom("org.bluez.Error.NotAuthorized", "denied");
+        let failure = confirm_power_on(denied().into(), || std::future::ready(Ok(true))).await;
+        assert_eq!(failure.unwrap_err().kind, bluer::ErrorKind::NotAuthorized);
+        let failure = confirm_power_on(busy(), || std::future::ready(Err(denied().into()))).await;
+        assert_eq!(failure.unwrap_err().kind, bluer::ErrorKind::NotAuthorized);
     }
 }
